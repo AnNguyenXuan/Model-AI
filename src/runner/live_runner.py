@@ -21,6 +21,7 @@ from src.data.pipeline import (
     align_higher_timeframe,
     clean_candles,
     drop_unclosed_candles,
+    utc_to_ny_close_ts,
     validate_no_gaps,
 )
 from src.data.providers.base import MarketDataProvider
@@ -85,9 +86,13 @@ class LiveRunner:
         raw_4h = self.provider.fetch_candles(self.symbol, self.tf_trend, limit=self.lookback_4h)
         raw_1d = self.provider.fetch_candles(self.symbol, self.tf_macro, limit=self.lookback_1d)
 
-        candles_1h = drop_unclosed_candles(clean_candles(raw_1h), self.tf_entry, now_ts=ref_ts)
-        candles_4h = drop_unclosed_candles(clean_candles(raw_4h), self.tf_trend, now_ts=ref_ts)
-        candles_1d = drop_unclosed_candles(clean_candles(raw_1d), self.tf_macro, now_ts=ref_ts)
+        # Đồng bộ mốc thời gian kiểm tra nến đã đóng theo đúng hệ giờ của provider (NY-Close vs UTC)
+        uses_ny_close = bool(getattr(self.provider, "normalize_ny_close", False))
+        candle_ref_ts = utc_to_ny_close_ts(ref_ts) if uses_ny_close else ref_ts
+
+        candles_1h = drop_unclosed_candles(clean_candles(raw_1h), self.tf_entry, now_ts=candle_ref_ts)
+        candles_4h = drop_unclosed_candles(clean_candles(raw_4h), self.tf_trend, now_ts=candle_ref_ts)
+        candles_1d = drop_unclosed_candles(clean_candles(raw_1d), self.tf_macro, now_ts=candle_ref_ts)
 
         if not candles_1h or not candles_4h:
             logger.warning("Không đủ nến 1H hoặc 4H đã đóng cửa để đánh giá.")

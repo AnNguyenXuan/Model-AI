@@ -16,6 +16,7 @@ from typing import List, Optional
 
 import requests
 
+from src.data.pipeline import normalize_gold_feed_candles
 from src.data.providers.base import MarketDataProvider
 from src.models import Candle
 
@@ -46,12 +47,14 @@ class TwelveDataProvider(MarketDataProvider):
         timeout_sec: int = 15,
         max_retries: int = 3,
         retry_backoff_sec: float = 2.0,
+        normalize_ny_close: bool = True,
     ):
         self.api_key = api_key or os.getenv("TWELVEDATA_API_KEY", "").strip()
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
         self.retry_backoff_sec = retry_backoff_sec
+        self.normalize_ny_close = normalize_ny_close
 
     def fetch_candles(
         self,
@@ -128,9 +131,18 @@ class TwelveDataProvider(MarketDataProvider):
             # Tránh đụng rate-limit 8 req/phút trên gói miễn phí khi tải nhiều batch
             time.sleep(1.0)
 
-        # Khử trùng và sắp xếp tăng dần
+        # Khử trùng, sắp xếp tăng dần và lọc sạch nến giả cuối tuần / ngày lễ / đồng bộ NY-Close
         dedup = {c.timestamp: c for c in all_candles}
         ordered = sorted(dedup.values(), key=lambda c: c.timestamp)
+        if self.normalize_ny_close:
+            ordered = normalize_gold_feed_candles(
+                ordered,
+                timeframe=timeframe,
+                convert_utc_to_ny_close=(timeframe != "1d"),
+                drop_weekends=True,
+                drop_holidays=True,
+                drop_synthetic_flat=True,
+            )
         if start_date is None and len(ordered) > limit:
             ordered = ordered[-limit:]
         return ordered

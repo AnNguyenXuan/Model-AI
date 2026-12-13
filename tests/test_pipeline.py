@@ -89,6 +89,47 @@ class TestPipeline(unittest.TestCase):
             self.assertAlmostEqual(candles[0].close, 383.8)
             self.assertEqual(candles[0].timestamp, _utc(2004, 6, 11, 7))
 
+    def test_ny_close_dst_and_weekend_holiday_filtering(self):
+        from src.data.pipeline import (
+            good_friday_date,
+            is_gold_market_holiday,
+            is_us_dst_utc,
+            normalize_gold_feed_candles,
+            utc_to_ny_close_ts,
+        )
+
+        # Kiểm tra US DST & chuyển NY-Close (+2h mùa đông EST, +3h mùa hè EDT)
+        winter_ts = _utc(2026, 1, 5, 1)   # 01:00 UTC -> 03:00 Server (+2h)
+        summer_ts = _utc(2026, 7, 6, 1)   # 01:00 UTC -> 04:00 Server (+3h)
+        self.assertFalse(is_us_dst_utc(winter_ts))
+        self.assertTrue(is_us_dst_utc(summer_ts))
+        self.assertEqual(utc_to_ny_close_ts(winter_ts), _utc(2026, 1, 5, 3))
+        self.assertEqual(utc_to_ny_close_ts(summer_ts), _utc(2026, 7, 6, 4))
+
+        # Good Friday 2026 là 03/04/2026
+        self.assertEqual(good_friday_date(2026), (4, 3))
+        self.assertTrue(is_gold_market_holiday(_utc(2026, 4, 3, 10)))
+        self.assertTrue(is_gold_market_holiday(_utc(2026, 12, 25, 10)))
+        self.assertTrue(is_gold_market_holiday(_utc(2026, 1, 1, 10)))
+        self.assertFalse(is_gold_market_holiday(_utc(2026, 4, 6, 10)))
+
+        raw_td = [
+            # Nến Chủ Nhật 2026-02-01 10:00 UTC (+2h -> Sun 12:00) -> PHẢI bị lọc bỏ
+            Candle(_utc(2026, 2, 1, 10), 4865.36, 4865.57, 4865.29, 4865.40, 0.0),
+            # Nến mở phiên Thứ 2 (Sun 22:00 UTC + 2h = Mon 00:00 Server) -> PHẢI giữ lại
+            Candle(_utc(2026, 2, 1, 22), 4865.0, 4880.0, 4860.0, 4875.0, 0.0),
+            # Nến giả ngày lễ Good Friday (2026-04-03 10:00 UTC + 3h = Fri 13:00) -> PHẢI bị lọc bỏ
+            Candle(_utc(2026, 4, 3, 10), 4700.0, 4700.5, 4699.8, 4700.2, 0.0),
+            # Nến phẳng đóng cửa sớm ngày lễ Mỹ (V=0, range/close < 0.015%) -> PHẢI bị lọc bỏ
+            Candle(_utc(2026, 7, 3, 19), 4400.0, 4400.2, 4399.9, 4400.1, 0.0),
+            # Nến giao dịch bình thường Thứ 2 -> PHẢI giữ lại
+            Candle(_utc(2026, 7, 6, 10), 4410.0, 4425.0, 4405.0, 4420.0, 0.0),
+        ]
+        cleaned = normalize_gold_feed_candles(raw_td, timeframe="1h")
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual(cleaned[0].timestamp, _utc(2026, 2, 2, 0))   # Sun 22:00 UTC -> Mon 00:00 Server
+        self.assertEqual(cleaned[1].timestamp, _utc(2026, 7, 6, 13))  # Mon 10:00 UTC -> Mon 13:00 Server (EDT)
+
 
 if __name__ == "__main__":
     unittest.main()
