@@ -1,0 +1,125 @@
+# ==============================================================================
+# CẤU HÌNH NHÁNH BITCOIN H2B — ORDER-FLOW NET TAKER USD DELTA (BINANCE FUTURES 24/7)
+# ==============================================================================
+# Chạy song song & độc lập hoàn toàn với nhánh Vàng (`config/config.yaml`) và nhánh
+# BTC CORE (`config/btc.yaml`). Không đụng tới DB, log hay trạng thái của 2 bot kia.
+#
+# Tham số ĐÓNG BĂNG theo kiểm định Sealed Vault (commit 1110cde, docs/btc_h2b_sealed_preregistration.md):
+# - Nguồn: Binance USDT-M Futures (`/fapi/v1/klines` & `/fapi/v1/ticker/price`), 24/7 UTC.
+# - Vào lệnh: 24h Net Taker USD Delta Z-score >= 2.0 (chuẩn hóa 168h) + 4H EMA50/200.
+# - Thoát lệnh: Cắt lỗ cứng 2.5 ATR (rủi ro 0.50%/lệnh, MaxLev 2.0x) + thoát kênh Donchian 36H.
+# - Kill-switch: Lỗ lũy kế từ đỉnh <= -15R (hoặc Equity DD >= 10%) -> dừng và kiểm toán lại.
+# - KHÔNG chỉnh tham số trong suốt giai đoạn forward test.
+
+symbol: "BTCUSDT"
+display_symbol: "BTCUSDT"
+market_profile: "crypto_24_7"
+
+timeframes:
+  entry: "1h"
+  trend: "4h"
+  macro: "1d"
+
+data:
+  provider: "binance"
+  binance:
+    market: "futures"              # BẮT BUỘC dùng Binance Futures (/fapi/v1/klines) khớp 100% kiểm định
+    timeout_sec: 15
+    max_retries: 3
+    retry_backoff_sec: 2.0
+    live_lookback_entry: 300       # Đủ tính 24h+168h Z-score + Donchian 36H + ATR14
+    live_lookback_trend: 260       # Đủ tính EMA200 khung 4H
+    live_lookback_macro: 100
+  csv:
+    path_entry: "data/history/BTCUSDT_futures_1h_sealed.csv"
+    path_trend: ""
+    path_macro: ""
+
+features:
+  entry_1h:
+    ema_20:  { func: ema, period: 20 }
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    rsi_14:  { func: rsi, period: 14 }
+    adx_14:  { func: adx, period: 14 }
+  trend_4h:
+    ema_20:  { func: ema, period: 20 }
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    adx_14:  { func: adx, period: 14 }
+  macro_1d:
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    rsi_14:  { func: rsi, period: 14 }
+
+portfolio:
+  max_total_open_signals: 1
+
+engines:
+  - name: "btc_h2b_orderflow"
+    type: "btc_orderflow_delta_1h"
+    label: "BTC H2B ORDER-FLOW"
+    tag: "H2B24"
+    enabled: true
+    risk_per_trade_pct: 0.50       # Rủi ro bảo thủ 0.50%/lệnh song song để so với CORE
+    strategy:
+      delta_window_bars: 24
+      zscore_window_bars: 168
+      zscore_threshold: 2.0
+      exit_lookback: 36
+      require_4h_trend: true
+      allow_long: true
+      allow_short: true
+      min_atr_pct: 0.001
+    risk:
+      sl_mode: "atr"
+      exit_mode: "signal_exit"
+      sl_atr_mult: 2.5
+      min_sl_pct: 0.0025
+      max_leverage: 2.0
+      tp1_rr: 2.0
+      tp2_rr: 6.0
+      max_active_signals: 1
+      cooldown_bars_after_close: 1
+      max_holding_bars: 1440
+
+backtest:
+  provider: "csv"
+  start_date: "2026-04-01"
+  end_date: null
+  initial_capital: 10000.0
+  execution_mode: "next_open"
+  spread_usd: 0.0
+  spread_bps: 15.0                 # 10bps taker + 5bps trượt giá thực tế
+  tp1_close_ratio: 0.0
+  export_csv_name: "backtest_trades_btc_h2b.csv"
+
+live:
+  candle_close_delay_sec: 10
+  poll_sleep_max_sec: 30
+  heartbeat_hour_utc: 1
+  max_consecutive_errors: 3
+  slippage_log_path: "logs/btc_h2b_slippage_log.csv"
+
+telegram:
+  enabled: true
+  display_timezone_offset_hours: 7
+  request_timeout_sec: 10
+  asset_name: "BITCOIN [H2B ORDER-FLOW]"
+  asset_icon: "🔵"
+  bot_title: "BTC H2B BOT"
+  container_name: "btc-h2b-signal-bot"
+  signal_footer: "Nhánh H2B Order-Flow (Futures 24h USD Delta Z>=2.0). Đặt SL cứng 2.5 ATR (đòn bẩy <= 2x), thoát khi có cảnh báo phá kênh 36H."
+
+storage:
+  db_path: "data/btc_h2b_signals.db"   # Tách riêng hoàn toàn khỏi Gold và BTC CORE
+
+logging:
+  level: "INFO"
+  dir: "logs"
+  filename: "btc_h2b_bot.log"
+  max_bytes: 5242880
+  backup_count: 5

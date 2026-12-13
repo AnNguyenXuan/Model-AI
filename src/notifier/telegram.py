@@ -119,6 +119,7 @@ class TelegramNotifier:
         id_safe = html.escape(plan.signal_id)
         sym_safe = html.escape(plan.symbol)
         label_safe = html.escape(plan.strategy_label)
+        name_safe = html.escape(plan.strategy_name)
 
         mkt_line = ""
         if market_price is not None and plan.entry > 0:
@@ -133,6 +134,7 @@ class TelegramNotifier:
 
         return (
             f"{self.asset_icon} <b>TÍN HIỆU {html.escape(self.asset_name)} ({sym_safe}) — {icon} {plan.direction.value} [{label_safe}]</b>\n"
+            f"🧠 <b>Chiến lược:</b> {label_safe} (<code>{name_safe}</code>)\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📍 <b>Entry (tín hiệu):</b> <code>{plan.entry:,.2f}</code>\n"
             f"{mkt_line}"
@@ -161,30 +163,36 @@ class TelegramNotifier:
         sym = html.escape(plan.symbol)
         sig_id = html.escape(plan.signal_id)
         lbl = html.escape(plan.strategy_label)
+        sname = html.escape(plan.strategy_name)
+        strat_line = f"🧠 <b>Chiến lược:</b> {lbl} (<code>{sname}</code>)\n"
         r_str = f"{plan.realized_r:+.2f}R" if plan.realized_r is not None else "N/A"
         exit_str = f"{plan.exit_price:,.2f}" if plan.exit_price is not None else "N/A"
 
         if event == TradeStatus.TP1_HIT:
             return (
                 f"🎯 <b>CHẠM TP1 — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"{strat_line}"
                 f"Giá đã đạt mục tiêu TP1 <code>{plan.tp1:,.2f}</code> (+{plan.rr_tp1:.1f}R).\n"
                 f"👉 Chốt 50% vị thế và giữ phần còn lại theo kế hoạch hướng tới TP2 <code>{plan.tp2:,.2f}</code>."
             )
         if event == TradeStatus.TP2_HIT:
             return (
                 f"✅ <b>HOÀN TẤT TP2 — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"{strat_line}"
                 f"Giá chạm mục tiêu TP2 <code>{plan.tp2:,.2f}</code>.\n"
-                f"📈 Kết quả ròng ước tính: <b>{r_str}</b> (giữ {plan.bars_held} nến 1H)."
+                f"📈 Kết quả ròng ước tính: <b>{r_str}</b> (giữ {plan.bars_held} nến {self.entry_tf_label})."
             )
         if event == TradeStatus.BE_HIT:
             return (
                 f"🛡️ <b>ĐÓNG HÒA VỐN (BE) — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"{strat_line}"
                 f"Phần vị thế còn lại đã đóng tại Entry <code>{plan.entry:,.2f}</code> sau khi chạm TP1.\n"
                 f"📈 Kết quả bảo toàn: <b>{r_str}</b>."
             )
         if event == TradeStatus.SL_HIT:
             return (
                 f"🛑 <b>CHẠM STOP LOSS — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"{strat_line}"
                 f"Giá chạm SL <code>{exit_str}</code>.\n"
                 f"📉 Kết quả: <b>{r_str}</b> (giữ {plan.bars_held} nến {self.entry_tf_label})."
             )
@@ -201,11 +209,13 @@ class TelegramNotifier:
                 )
             return (
                 f"🔄 <b>TÍN HIỆU THOÁT LỆNH — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"{strat_line}"
                 f"Đóng vị thế chủ động theo kênh thoát tại giá tín hiệu <code>{exit_str}</code>.{mkt_part}\n"
                 f"📊 Kết quả ròng ước tính: <b>{r_str}</b> (giữ {plan.bars_held} nến {self.entry_tf_label})."
             )
         return (
             f"⌛ <b>HẾT HẠN KÈO — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+            f"{strat_line}"
             f"Đóng theo giá đóng cửa <code>{exit_str}</code> sau {plan.bars_held} nến {self.entry_tf_label}.\n"
             f"📊 Kết quả ước tính: <b>{r_str}</b>."
         )
@@ -224,10 +234,15 @@ class TelegramNotifier:
         last_price: float,
         open_count: int,
         weekly_stats: Dict[str, Any],
+        active_strategies: Optional[list[str]] = None,
     ) -> bool:
         now_local = datetime.now(self.local_tz).strftime(f"%Y-%m-%d %H:%M {self.tz_label}")
+        strat_line = ""
+        if active_strategies:
+            strat_line = f"🧠 Chiến lược: <b>{html.escape(', '.join(active_strategies))}</b>\n"
         msg = (
-            f"💚 <b>{html.escape(self.bot_title)} HEARTBEAT — {html.escape(symbol)}</b>\n"
+            f"{self.asset_icon} <b>{html.escape(self.bot_title)} HEARTBEAT — {html.escape(symbol)}</b>\n"
+            f"{strat_line}"
             f"⏰ Thời điểm: {now_local}\n"
             f"💰 Giá đóng cửa {self.entry_tf_label} gần nhất: <code>{last_price:,.2f}</code>\n"
             f"📂 Tín hiệu đang mở: <b>{open_count}</b>\n"

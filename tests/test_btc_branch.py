@@ -236,10 +236,14 @@ class TestBtcBranch(unittest.TestCase):
             )
             sig_msg = notifier.format_signal_message(sample, market_price=65032.5)
             self.assertIn("TÍN HIỆU BITCOIN", sig_msg)
+            self.assertIn("Chiến lược:", sig_msg)
+            self.assertIn("btc_turtle_4h", sig_msg)
             self.assertIn("65,032.50", sig_msg)
             self.assertIn("+5.0 bps", sig_msg)
             upd_msg = notifier.format_update_message(sample, TradeStatus.SIGNAL_EXIT, market_price=70964.5)
             self.assertIn("TÍN HIỆU THOÁT LỆNH", upd_msg)
+            self.assertIn("Chiến lược:", upd_msg)
+            self.assertIn("btc_turtle_4h", upd_msg)
             self.assertIn("+4.00R", upd_msg)
             self.assertIn("+5.0 bps", upd_msg)
 
@@ -350,6 +354,19 @@ class TestBtcBranch(unittest.TestCase):
         full_before = [(t.signal_id, t.entry, t.stop_loss) for t in trades_full if t.closed_time and t.closed_time <= cut_ts]
         cut_before = [(t.signal_id, t.entry, t.stop_loss) for t in trades_cut if t.closed_time and t.closed_time <= cut_ts]
         self.assertEqual(full_before, cut_before)
+
+    def test_btc_h2b_yaml_config_and_futures_provider(self):
+        cfg = load_config("config/btc_h2b.yaml")
+        self.assertEqual(cfg["data"]["provider"], "binance")
+        self.assertEqual(cfg["data"]["binance"]["market"], "futures")
+        self.assertEqual(cfg["storage"]["db_path"], "data/btc_h2b_signals.db")
+        self.assertEqual(cfg["live"]["slippage_log_path"], "logs/btc_h2b_slippage_log.csv")
+        engines = build_engines(cfg)
+        self.assertEqual(len(engines), 1)
+        self.assertEqual(engines[0].name, "btc_h2b_orderflow")
+        self.assertEqual(engines[0].tag, "H2B24")
+        self.assertAlmostEqual(engines[0].risk_pct, 0.50)
+        self.assertIsInstance(engines[0].strategy, BtcOrderFlowDeltaStrategy)
 
 
 if __name__ == "__main__":

@@ -367,7 +367,10 @@ class LiveRunner:
         week_ago = now_ts - 7 * 86400
         stats = self.store.get_recent_stats(since_ts=week_ago)
         open_count = len(self.store.get_open_signals())
-        if self.notifier.send_heartbeat(self.display_symbol, last_price, open_count, stats):
+        active_strats = [f"{e.label} ({e.name})" for e in self.engines]
+        if self.notifier.send_heartbeat(
+            self.display_symbol, last_price, open_count, stats, active_strategies=active_strats
+        ):
             self.store.set_kv("last_heartbeat_date", today_str)
 
     def _sleep_interruptible(self, total_seconds: float) -> None:
