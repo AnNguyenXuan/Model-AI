@@ -1,0 +1,156 @@
+# ==============================================================================
+# CẤU HÌNH NHÁNH BITCOIN (BTCUSDT) — CORE-ONLY FORWARD TEST (BINANCE 24/7)
+# ==============================================================================
+# Tách riêng hoàn toàn khỏi nhánh Vàng (`config/config.yaml`), dùng chung toàn bộ
+# tầng core (pipeline, indicators, backtest, trade_planner, state_store, telegram).
+#
+# Chế độ Forward Test đóng băng (Signal-Only, xem docs/btc_forward_test_protocol.md):
+# - BẬT duy nhất nhánh CORE (`btc_turtle_4h`, 1H DC96 + 4H EMA50/200 + Exit DC36)
+#   ở mức rủi ro bảo thủ 0.50%/lệnh (trần đòn bẩy 2.0x).
+# - TẮT nhánh FAST (`btc_turtle_fast`) do trùng lệnh 99.6% với CORE và âm sau phí trên OOS.
+# - Kill-switch: lỗ lũy kế từ đỉnh <= -20R thì dừng và kiểm toán lại.
+# - KHÔNG chỉnh tham số trong suốt giai đoạn forward test.
+
+symbol: "BTCUSDT"
+display_symbol: "BTCUSDT"
+market_profile: "crypto_24_7"
+
+timeframes:
+  entry: "1h"
+  trend: "4h"
+  macro: "1d"
+
+data:
+  provider: "binance"
+  binance:
+    market: "spot"                 # "spot" (api.binance.com) hoặc "futures" (fapi.binance.com)
+    timeout_sec: 15
+    max_retries: 3
+    retry_backoff_sec: 2.0
+    live_lookback_entry: 300       # Đủ tính Donchian 96H + ATR14 + EMA200
+    live_lookback_trend: 260       # Đủ tính EMA200 khung 4H
+    live_lookback_macro: 100
+  csv:
+    path_entry: "data/history/BTCUSDT_1h.csv"
+    path_trend: ""                 # Tự động resample từ 1H -> 4H (không lookahead)
+    path_macro: ""                 # Tự động resample từ 1H -> 1D (không lookahead)
+
+features:
+  entry_1h:
+    ema_20:  { func: ema, period: 20 }
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    rsi_14:  { func: rsi, period: 14 }
+    adx_14:  { func: adx, period: 14 }
+  trend_4h:
+    ema_20:  { func: ema, period: 20 }
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    adx_14:  { func: adx, period: 14 }
+  macro_1d:
+    ema_50:  { func: ema, period: 50 }
+    ema_200: { func: ema, period: 200 }
+    atr_14:  { func: atr, period: 14 }
+    rsi_14:  { func: rsi, period: 14 }
+
+portfolio:
+  max_total_open_signals: 1        # Chỉ chạy 1 nhánh CORE trong giai đoạn forward test
+
+engines:
+  # ----------------------------------------------------------------------------
+  # NHÁNH 1 (CORE): BTC 1H DONCHIAN 96H + LỌC XU HƯỚNG 4H (EMA50/200)
+  # - Chất lượng cao nhất (PF 1.63 sau taker+slip+funding thật), dương trên cả IS, OOS, Sealed.
+  # ----------------------------------------------------------------------------
+  - name: "btc_turtle_4h"
+    type: "btc_turtle_1h"
+    label: "BTC TURTLE 4H"
+    tag: "BTC96"
+    enabled: true
+    risk_per_trade_pct: 0.50       # Rủi ro bảo thủ 0.50%/lệnh cho giai đoạn forward test
+    strategy:
+      entry_lookback: 96
+      exit_lookback: 36
+      require_4h_trend: true
+      allow_long: true
+      allow_short: true
+      min_atr_pct: 0.001
+    risk:
+      sl_mode: "atr"
+      exit_mode: "signal_exit"
+      sl_atr_mult: 2.5
+      min_sl_pct: 0.0025           # Tránh SL quá sát (<0.25%) bị phí ăn mòn
+      max_leverage: 2.0            # Khóa trần đòn bẩy thực tế <= 2.0x
+      tp1_rr: 2.0                  # Mốc tham khảo hiển thị trên Telegram (không tự chốt non)
+      tp2_rr: 6.0                  # Mốc tham khảo hiển thị trên Telegram
+      max_active_signals: 1
+      cooldown_bars_after_close: 1
+      max_holding_bars: 1440       # Tối đa 60 ngày
+
+  # ----------------------------------------------------------------------------
+  # NHÁNH 2 (FAST): ĐÃ TẮT (enabled: false)
+  # - Lý do: trùng 99.6% thời gian giữ lệnh với CORE (tương quan r=+0.84) và âm sau phí trên OOS.
+  # ----------------------------------------------------------------------------
+  - name: "btc_turtle_fast"
+    type: "btc_turtle_1h"
+    label: "BTC FAST 72H"
+    tag: "BTC72"
+    enabled: false
+    risk_per_trade_pct: 1.00
+    strategy:
+      entry_lookback: 72
+      exit_lookback: 36
+      require_4h_trend: false
+      allow_long: true
+      allow_short: true
+      min_atr_pct: 0.001
+    risk:
+      sl_mode: "atr"
+      exit_mode: "signal_exit"
+      sl_atr_mult: 2.5
+      min_sl_pct: 0.0025
+      max_leverage: 2.0
+      tp1_rr: 2.0
+      tp2_rr: 6.0
+      max_active_signals: 1
+      cooldown_bars_after_close: 1
+      max_holding_bars: 1440
+
+backtest:
+  provider: "csv"
+  start_date: "2020-01-01"
+  end_date: null
+  initial_capital: 10000.0
+  execution_mode: "next_open"      # Khớp nghiêm ngặt tại Open[t+1]
+  spread_usd: 0.0
+  spread_bps: 10.0                 # Phí + trượt giá Binance Futures 10 bps khứ hồi (0.10%)
+  tp1_close_ratio: 0.0
+  export_csv_name: "backtest_trades_btc.csv"
+
+live:
+  candle_close_delay_sec: 10       # Binance đóng nến rất chuẩn, trễ 10s là đủ an toàn
+  poll_sleep_max_sec: 30
+  heartbeat_hour_utc: 1
+  max_consecutive_errors: 3
+  slippage_log_path: "logs/btc_slippage_log.csv"  # Tự động ghi giá tín hiệu vs giá thị trường lúc phát
+
+telegram:
+  enabled: true
+  display_timezone_offset_hours: 7
+  request_timeout_sec: 10
+  asset_name: "BITCOIN"
+  asset_icon: "🟠"
+  bot_title: "BTC SIGNAL BOT"
+  container_name: "btc-signal-bot"
+  signal_footer: "Gợi ý: Đặt cứng SL theo ATR (đòn bẩy tối đa 2x). Giữ lệnh cho đến khi nhận cảnh báo TÍN HIỆU THOÁT (phá kênh Donchian 36H)."
+
+storage:
+  db_path: "data/btc_signals.db"   # Tách riêng SQLite khỏi nhánh Vàng
+
+logging:
+  level: "INFO"
+  dir: "logs"
+  file_name: "btc_bot.log"
+  max_bytes: 5242880
+  backup_count: 5

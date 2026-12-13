@@ -23,3 +23,10 @@ class MarketDataProvider(ABC):
         theo timestamp.
         """
         raise NotImplementedError
+
+    def fetch_live_price(self, symbol: str) -> Optional[float]:
+        """
+        Tùy chọn lấy giá thị trường tức thời tại thời điểm phát tín hiệu để đo trượt giá thật.
+        Mặc định trả về `None` nếu provider không hỗ trợ hoặc không cần gọi thêm endpoint.
+        """
+        return None

@@ -18,6 +18,9 @@ import argparse
 import sys
 
 from src.config import load_config, setup_logging
+from src.data.pipeline import timeframe_to_seconds
+from src.data.providers.base import MarketDataProvider
+from src.data.providers.binance import BinanceProvider
 from src.data.providers.twelvedata import TwelveDataProvider
 from src.notifier.telegram import TelegramNotifier
 from src.runner.backtest_runner import run_backtest_mode
@@ -28,11 +31,47 @@ from src.strategy.factory import build_engines
 
 def build_telegram_notifier(cfg: dict) -> TelegramNotifier:
     tg_cfg = cfg.get("telegram", {})
+    entry_tf = cfg.get("timeframes", {}).get("entry", "1h")
     return TelegramNotifier(
         enabled=bool(tg_cfg.get("enabled", True)),
         tz_offset_hours=int(tg_cfg.get("display_timezone_offset_hours", 7)),
         timeout_sec=int(tg_cfg.get("request_timeout_sec", 10)),
+        asset_name=str(tg_cfg.get("asset_name", "VÀNG")),
+        asset_icon=str(tg_cfg.get("asset_icon", "🟡")),
+        bot_title=str(tg_cfg.get("bot_title", "GOLD BOT")),
+        container_name=str(tg_cfg.get("container_name", "gold-signal-bot")),
+        entry_tf_label=entry_tf.upper(),
+        entry_tf_sec=timeframe_to_seconds(entry_tf),
+        signal_footer=str(
+            tg_cfg.get(
+                "signal_footer",
+                "Gợi ý: Chốt 50% khối lượng tại TP1, giữ 50% còn lại hướng tới TP2.",
+            )
+        ),
     )
+
+
+def build_live_provider(cfg: dict) -> MarketDataProvider:
+    data_cfg = cfg["data"]
+    provider_name = str(data_cfg.get("provider", "twelvedata")).lower()
+    if provider_name == "binance":
+        bn_cfg = data_cfg.get("binance", {})
+        return BinanceProvider(
+            base_url=bn_cfg.get("base_url"),
+            market_type=bn_cfg.get("market", "spot"),
+            timeout_sec=int(bn_cfg.get("timeout_sec", 15)),
+            max_retries=int(bn_cfg.get("max_retries", 3)),
+            retry_backoff_sec=float(bn_cfg.get("retry_backoff_sec", 2.0)),
+        )
+    if provider_name == "twelvedata":
+        td_cfg = data_cfg.get("twelvedata", {})
+        return TwelveDataProvider(
+            base_url=td_cfg.get("base_url", "https://api.twelvedata.com"),
+            timeout_sec=int(td_cfg.get("timeout_sec", 15)),
+            max_retries=int(td_cfg.get("max_retries", 3)),
+            retry_backoff_sec=float(td_cfg.get("retry_backoff_sec", 2.0)),
+        )
+    raise ValueError(f"Live provider không được hỗ trợ: {provider_name}")
 
 
 def main() -> None:
@@ -47,7 +86,7 @@ def main() -> None:
     parser.add_argument("--env", default=".env", help="Đường dẫn file biến môi trường .env")
     parser.add_argument(
         "--provider",
-        choices=["twelvedata", "csv"],
+        choices=["twelvedata", "binance", "csv"],
         default=None,
         help="Ghi đè nguồn dữ liệu backtest (mặc định dùng CSV nội bộ, không gọi API)",
     )
@@ -82,13 +121,7 @@ def main() -> None:
         return
 
     # Mode: live
-    td_cfg = cfg["data"].get("twelvedata", {})
-    provider = TwelveDataProvider(
-        base_url=td_cfg.get("base_url", "https://api.twelvedata.com"),
-        timeout_sec=int(td_cfg.get("timeout_sec", 15)),
-        max_retries=int(td_cfg.get("max_retries", 3)),
-        retry_backoff_sec=float(td_cfg.get("retry_backoff_sec", 2.0)),
-    )
+    provider = build_live_provider(cfg)
     engines = build_engines(cfg)
     store = StateStore(db_path=cfg.get("storage", {}).get("db_path", "data/signals.db"))
     notifier = build_telegram_notifier(cfg)

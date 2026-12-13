@@ -9,11 +9,13 @@ LiveRunner Multi-Engine: vòng lặp vận hành 24/7 trên VPS Linux (Docker) c
 
 from __future__ import annotations
 
+import csv
 import logging
 import signal
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.backtest.engine import build_market_context
@@ -21,11 +23,13 @@ from src.data.pipeline import (
     align_higher_timeframe,
     clean_candles,
     drop_unclosed_candles,
+    timeframe_to_seconds,
     utc_to_ny_close_ts,
     validate_no_gaps,
 )
 from src.data.providers.base import MarketDataProvider
 from src.features.registry import build_features
+from src.models import Direction, TradePlan
 from src.notifier.telegram import TelegramNotifier
 from src.storage.state_store import StateStore
 from src.strategy.factory import EngineSpec
@@ -52,20 +56,24 @@ class LiveRunner:
 
         self.symbol = cfg["symbol"]
         self.display_symbol = cfg.get("display_symbol", "XAUUSD")
+        self.market_profile = str(cfg.get("market_profile", "metals_fx")).lower()
         self.tf_entry = cfg["timeframes"]["entry"]
         self.tf_trend = cfg["timeframes"]["trend"]
         self.tf_macro = cfg["timeframes"]["macro"]
+        self.entry_tf_sec = timeframe_to_seconds(self.tf_entry)
 
-        td_cfg = cfg["data"].get("twelvedata", {})
-        self.lookback_1h = int(td_cfg.get("live_lookback_1h", 300))
-        self.lookback_4h = int(td_cfg.get("live_lookback_4h", 260))
-        self.lookback_1d = int(td_cfg.get("live_lookback_1d", 250))
+        provider_name = str(cfg.get("data", {}).get("provider", "twelvedata")).lower()
+        prov_cfg = cfg["data"].get(provider_name, cfg["data"].get("twelvedata", {}))
+        self.lookback_1h = int(prov_cfg.get("live_lookback_entry", prov_cfg.get("live_lookback_1h", 300)))
+        self.lookback_4h = int(prov_cfg.get("live_lookback_trend", prov_cfg.get("live_lookback_4h", 260)))
+        self.lookback_1d = int(prov_cfg.get("live_lookback_macro", prov_cfg.get("live_lookback_1d", 250)))
 
         live_cfg = cfg.get("live", {})
         self.candle_close_delay_sec = int(live_cfg.get("candle_close_delay_sec", 15))
         self.poll_sleep_max_sec = int(live_cfg.get("poll_sleep_max_sec", 30))
         self.heartbeat_hour_utc = int(live_cfg.get("heartbeat_hour_utc", 1))
         self.max_consecutive_errors = int(live_cfg.get("max_consecutive_errors", 3))
+        self.slippage_log_path: Optional[str] = live_cfg.get("slippage_log_path")
         self.tp1_close_ratio = float(cfg.get("backtest", {}).get("tp1_close_ratio", 0.5))
         self.max_total_open = int(
             cfg.get("portfolio", {}).get("max_total_open_signals", len(engines))
@@ -98,9 +106,13 @@ class LiveRunner:
             logger.warning("Không đủ nến 1H hoặc 4H đã đóng cửa để đánh giá.")
             return {"status": "insufficient_data"}
 
-        gaps = validate_no_gaps(candles_1h[-48:], self.tf_entry)
+        gaps = validate_no_gaps(
+            candles_1h[-48:],
+            self.tf_entry,
+            ignore_gold_market_breaks=(self.market_profile != "crypto_24_7"),
+        )
         if gaps:
-            logger.warning("Phát hiện %d khoảng trống bất thường trong 48 nến 1H gần nhất.", len(gaps))
+            logger.warning("Phát hiện %d khoảng trống bất thường trong 48 nến %s gần nhất.", len(gaps), self.tf_entry)
 
         latest_1h = candles_1h[-1]
         last_processed_raw = self.store.get_kv("last_processed_1h_ts")
@@ -179,7 +191,43 @@ class LiveRunner:
                 if saved_eval and hasattr(eng.strategy, "set_last_eval_ts"):
                     eng.strategy.set_last_eval_ts(int(saved_eval))
 
-                # Luôn đánh giá để cập nhật mốc nến 4H/1D mới nhất của nhánh
+                # Kiểm tra tín hiệu thoát chủ động cho các lệnh đang mở của nhánh (vd BTC Donchian 36H)
+                eng_open = self.store.get_open_signals(strategy_name=eng.name)
+                for open_tr in list(eng_open):
+                    exit_reason = eng.strategy.should_exit(ctx, open_tr)
+                    if exit_reason is not None:
+                        ev = eng.planner.close_on_signal_exit(
+                            open_tr,
+                            exit_price=latest_1h.close,
+                            closed_time=latest_1h.timestamp + self.entry_tf_sec,
+                        )
+                        live_px = self.provider.fetch_live_price(self.symbol)
+                        self._record_slippage(
+                            plan=open_tr,
+                            event_type="SIGNAL_EXIT",
+                            candle_close_ts=latest_1h.timestamp + self.entry_tf_sec,
+                            signal_price=latest_1h.close,
+                            market_price=live_px,
+                            dispatch_ts=int(time.time()),
+                        )
+                        self.store.update_signal(open_tr)
+                        self.notifier.send_trade_update(open_tr, ev, market_price=live_px)
+                        self.store.set_kv(
+                            f"last_closed_1h_ts:{eng.name}", str(latest_1h.timestamp)
+                        )
+                        events_sent += 1
+                        total_open = max(0, total_open - 1)
+                        logger.info(
+                            "Thoát chủ động [%s] %s (%s) -> %+.2fR | signal=%.2f market=%s",
+                            open_tr.strategy_label,
+                            open_tr.signal_id,
+                            exit_reason,
+                            open_tr.realized_r or 0.0,
+                            latest_1h.close,
+                            f"{live_px:.2f}" if live_px is not None else "N/A",
+                        )
+
+                # Luôn đánh giá để cập nhật mốc nến khung lớn mới nhất của nhánh
                 candidate = eng.strategy.evaluate(ctx)
                 if hasattr(eng.strategy, "get_last_eval_ts"):
                     self.store.set_kv(kv_eval_key, str(eng.strategy.get_last_eval_ts()))
@@ -201,7 +249,7 @@ class LiveRunner:
 
                 last_closed_raw = self.store.get_kv(f"last_closed_1h_ts:{eng.name}")
                 last_closed_ts = int(last_closed_raw) if last_closed_raw else 0
-                cooldown_sec = eng.planner.cooldown_bars_after_close * 3600
+                cooldown_sec = eng.planner.cooldown_bars_after_close * self.entry_tf_sec
                 if last_closed_ts > 0 and (latest_1h.timestamp - last_closed_ts) < cooldown_sec:
                     continue
 
@@ -211,15 +259,25 @@ class LiveRunner:
                     display_symbol=self.display_symbol,
                 )
                 if plan is not None and self.store.save_signal(plan):
-                    self.notifier.send_signal(plan)
+                    live_px = self.provider.fetch_live_price(self.symbol)
+                    self._record_slippage(
+                        plan=plan,
+                        event_type="ENTRY",
+                        candle_close_ts=latest_1h.timestamp + self.entry_tf_sec,
+                        signal_price=plan.entry,
+                        market_price=live_px,
+                        dispatch_ts=int(time.time()),
+                    )
+                    self.notifier.send_signal(plan, market_price=live_px)
                     new_signal_ids.append(plan.signal_id)
                     total_open += 1
                     logger.info(
-                        "PHÁT TÍN HIỆU MỚI [%s]: %s %s @ %.2f | SL=%.2f | TP1=%.2f | TP2=%.2f",
+                        "PHÁT TÍN HIỆU MỚI [%s]: %s %s @ %.2f (mkt=%s) | SL=%.2f | TP1=%.2f | TP2=%.2f",
                         plan.strategy_label,
                         plan.signal_id,
                         plan.direction.value,
                         plan.entry,
+                        f"{live_px:.2f}" if live_px is not None else "N/A",
                         plan.stop_loss,
                         plan.tp1,
                         plan.tp2,
@@ -235,6 +293,68 @@ class LiveRunner:
             "events_sent": events_sent,
             "new_signal_ids": new_signal_ids,
         }
+
+    def _record_slippage(
+        self,
+        plan: TradePlan,
+        event_type: str,
+        candle_close_ts: int,
+        signal_price: float,
+        market_price: Optional[float],
+        dispatch_ts: int,
+    ) -> None:
+        """Ghi log append-only giá tín hiệu vs giá thị trường tức thời để đo trượt giá thật."""
+        if not self.slippage_log_path:
+            return
+        path = Path(self.slippage_log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not path.exists()
+
+        slip_bps_str = ""
+        if market_price is not None and signal_price > 0:
+            is_buy_action = (
+                (event_type == "ENTRY" and plan.direction == Direction.BUY)
+                or (event_type != "ENTRY" and plan.direction == Direction.SELL)
+            )
+            diff = (market_price - signal_price) if is_buy_action else (signal_price - market_price)
+            slip_bps_str = f"{diff / signal_price * 10000.0:.2f}"
+
+        fields = [
+            "signal_id",
+            "event_type",
+            "strategy_name",
+            "direction",
+            "candle_close_utc",
+            "dispatch_utc",
+            "latency_sec",
+            "signal_price",
+            "bot_market_price",
+            "bot_slippage_bps",
+            "user_received_price",
+            "user_slippage_bps",
+            "notes",
+        ]
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(
+                {
+                    "signal_id": plan.signal_id,
+                    "event_type": event_type,
+                    "strategy_name": plan.strategy_name,
+                    "direction": plan.direction.value,
+                    "candle_close_utc": datetime.fromtimestamp(candle_close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "dispatch_utc": datetime.fromtimestamp(dispatch_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "latency_sec": dispatch_ts - candle_close_ts,
+                    "signal_price": f"{signal_price:.2f}",
+                    "bot_market_price": f"{market_price:.2f}" if market_price is not None else "",
+                    "bot_slippage_bps": slip_bps_str,
+                    "user_received_price": "",
+                    "user_slippage_bps": "",
+                    "notes": "",
+                }
+            )
 
     def _maybe_send_heartbeat(self, last_price: float, now_ts: int) -> None:
         now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
@@ -259,7 +379,8 @@ class LiveRunner:
             self._stop_event.wait(timeout=min(rem, self.poll_sleep_max_sec))
 
     def _next_candle_run_ts(self, now_ts: int) -> int:
-        return ((now_ts // 3600) + 1) * 3600 + self.candle_close_delay_sec
+        step = self.entry_tf_sec
+        return ((now_ts // step) + 1) * step + self.candle_close_delay_sec
 
     def run_forever(self) -> None:
         signal.signal(signal.SIGINT, self.request_stop)
@@ -267,8 +388,10 @@ class LiveRunner:
 
         labels = ", ".join(e.label for e in self.engines)
         logger.info(
-            "Khởi động Gold Signal Bot 24/7 (%s | %d Engines: %s)",
+            "Khởi động Signal Bot 24/7 (%s | %s | TF=%s | %d Engines: %s)",
             self.display_symbol,
+            self.market_profile,
+            self.tf_entry,
             len(self.engines),
             labels,
         )
@@ -286,13 +409,13 @@ class LiveRunner:
             if self._stop_event.is_set():
                 break
 
-            if not is_gold_market_open(int(time.time())):
-                logger.debug("Thị trường Vàng đóng cửa cuối tuần, bỏ qua gọi API.")
+            if self.market_profile != "crypto_24_7" and not is_gold_market_open(int(time.time())):
+                logger.debug("Thị trường đóng cửa cuối tuần, bỏ qua gọi API.")
                 continue
 
             self._safe_cycle()
 
-        logger.info("Gold Signal Bot đã dừng an toàn.")
+        logger.info("Signal Bot (%s) đã dừng an toàn.", self.display_symbol)
 
     def _safe_cycle(self) -> None:
         try:

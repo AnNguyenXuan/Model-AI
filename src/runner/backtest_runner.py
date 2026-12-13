@@ -10,7 +10,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.backtest.engine import run_multi_engine_backtest
 from src.backtest.metrics import BacktestReport, format_report
-from src.data.pipeline import clean_candles, resample_candles, validate_no_gaps
+from src.data.pipeline import clean_candles, resample_candles, timeframe_to_seconds, validate_no_gaps
+from src.data.providers.binance import BinanceProvider
 from src.data.providers.csv_provider import CsvDataProvider
 from src.data.providers.twelvedata import TwelveDataProvider
 from src.features.registry import build_features
@@ -38,9 +39,9 @@ def _load_backtest_data(
     if provider_name == "csv":
         csv_cfg = data_cfg.get("csv", {})
         paths = {
-            tf_cfg["entry"]: csv_cfg.get("path_1h", ""),
-            tf_cfg["trend"]: csv_cfg.get("path_4h", ""),
-            tf_cfg["macro"]: csv_cfg.get("path_1d", ""),
+            tf_cfg["entry"]: csv_cfg.get("path_entry", csv_cfg.get("path_1h", "")),
+            tf_cfg["trend"]: csv_cfg.get("path_trend", csv_cfg.get("path_4h", "")),
+            tf_cfg["macro"]: csv_cfg.get("path_macro", csv_cfg.get("path_1d", "")),
         }
         provider = CsvDataProvider(paths)
         candles_1h = clean_candles(
@@ -76,10 +77,30 @@ def _load_backtest_data(
         candles_1d = resample_candles(candles_1h, tf_cfg["macro"])
         return candles_1h, candles_4h, candles_1d
 
+    if provider_name == "binance":
+        bn_cfg = data_cfg.get("binance", {})
+        provider = BinanceProvider(
+            base_url=bn_cfg.get("base_url"),
+            market_type=bn_cfg.get("market", "spot"),
+            timeout_sec=int(bn_cfg.get("timeout_sec", 15)),
+            max_retries=int(bn_cfg.get("max_retries", 3)),
+            retry_backoff_sec=float(bn_cfg.get("retry_backoff_sec", 2.0)),
+        )
+        candles_1h = clean_candles(
+            provider.fetch_candles(symbol, tf_cfg["entry"], start_date=start_date, end_date=end_date)
+        )
+        candles_4h = resample_candles(candles_1h, tf_cfg["trend"])
+        candles_1d = resample_candles(candles_1h, tf_cfg["macro"])
+        return candles_1h, candles_4h, candles_1d
+
     raise ValueError(f"Provider không được hỗ trợ: {provider_name}")
 
 
-def export_trades_csv(trades: List[TradePlan], out_path: str = "logs/backtest_trades.csv") -> None:
+def export_trades_csv(
+    trades: List[TradePlan],
+    out_path: str = "logs/backtest_trades.csv",
+    entry_tf_sec: int = 3600,
+) -> None:
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = [
@@ -92,7 +113,7 @@ def export_trades_csv(trades: List[TradePlan], out_path: str = "logs/backtest_tr
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for t in trades:
-            entry_t = datetime.fromtimestamp(t.timestamp + 3600, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            entry_t = datetime.fromtimestamp(t.timestamp + entry_tf_sec, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
             close_t = (
                 datetime.fromtimestamp(t.closed_time, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
                 if t.closed_time
@@ -139,9 +160,20 @@ def run_backtest_mode(
     if not candles_1h:
         raise RuntimeError("Không có dữ liệu nến 1H để chạy backtest.")
 
-    gaps_1h = validate_no_gaps(candles_1h, cfg["timeframes"]["entry"])
+    tf_cfg = cfg["timeframes"]
+    entry_tf = tf_cfg["entry"]
+    trend_tf = tf_cfg["trend"]
+    macro_tf = tf_cfg["macro"]
+    entry_tf_sec = timeframe_to_seconds(entry_tf)
+    market_profile = str(cfg.get("market_profile", "metals_fx")).lower()
+
+    gaps_1h = validate_no_gaps(
+        candles_1h,
+        entry_tf,
+        ignore_gold_market_breaks=(market_profile != "crypto_24_7"),
+    )
     if gaps_1h:
-        logger.warning("Cảnh báo: phát hiện %d khoảng trống dữ liệu 1H bất thường.", len(gaps_1h))
+        logger.warning("Cảnh báo: phát hiện %d khoảng trống dữ liệu %s bất thường.", len(gaps_1h), entry_tf)
 
     feat_cfg = cfg["features"]
     features_1h = build_features(candles_1h, feat_cfg["entry_1h"])
@@ -150,6 +182,11 @@ def run_backtest_mode(
 
     engines = build_engines(cfg)
     display_symbol = cfg.get("display_symbol", "XAUUSD")
+    bars_per_year = (
+        (365.25 * 86400.0 / entry_tf_sec)
+        if market_profile == "crypto_24_7"
+        else (252.0 * 23.0 * 3600.0 / entry_tf_sec)
+    )
 
     trades, _, report = run_multi_engine_backtest(
         candles_1h=candles_1h,
@@ -162,19 +199,25 @@ def run_backtest_mode(
         backtest_cfg=cfg.get("backtest", {}),
         portfolio_cfg=cfg.get("portfolio", {}),
         display_symbol=display_symbol,
+        entry_tf=entry_tf,
+        trend_tf=trend_tf,
+        macro_tf=macro_tf,
+        bars_per_year=bars_per_year,
     )
 
     summary = format_report(report, symbol=display_symbol)
     print(summary)
     logger.info(
-        "Hoàn tất backtest %d nến 1H (%d engines) -> %d lệnh.",
+        "Hoàn tất backtest %d nến %s (%d engines) -> %d lệnh.",
         len(candles_1h),
+        entry_tf,
         len(engines),
         report.total_trades,
     )
 
     log_dir = cfg.get("logging", {}).get("dir", "logs")
-    out_csv = str(Path(log_dir) / "backtest_trades.csv")
-    export_trades_csv(trades, out_path=out_csv)
+    csv_name = cfg.get("backtest", {}).get("export_csv_name", "backtest_trades.csv")
+    out_csv = str(Path(log_dir) / csv_name)
+    export_trades_csv(trades, out_path=out_csv, entry_tf_sec=entry_tf_sec)
     logger.info("Đã xuất chi tiết danh sách lệnh tại %s", out_csv)
     return report

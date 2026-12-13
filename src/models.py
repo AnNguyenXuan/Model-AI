@@ -18,6 +18,7 @@ class TradeStatus(Enum):
     TP2_HIT = "TP2_HIT"     # Đã hoàn tất TP2
     SL_HIT = "SL_HIT"       # Đã chạm Stop Loss ban đầu
     BE_HIT = "BE_HIT"       # Sau khi chạm TP1, giá quay lại Entry (hòa vốn phần còn lại)
+    SIGNAL_EXIT = "SIGNAL_EXIT"  # Đóng lệnh chủ động theo tín hiệu thoát chiến lược (vd phá kênh Donchian)
     EXPIRED = "EXPIRED"     # Quá thời gian nắm giữ tối đa -> đóng theo giá đóng cửa
 
 

@@ -143,10 +143,12 @@ def _compute_strategy_stats(
     return stats
 
 
-def _compute_yearly_stats(trades: List[TradePlan], trade_net_r: List[float]) -> List[YearlyStat]:
+def _compute_yearly_stats(
+    trades: List[TradePlan], trade_net_r: List[float], entry_tf_sec: int = 3600
+) -> List[YearlyStat]:
     by_year: Dict[int, List[tuple[TradePlan, float]]] = {}
     for t, r in zip(trades, trade_net_r):
-        yr = datetime.fromtimestamp(t.timestamp + 3600, tz=timezone.utc).year
+        yr = datetime.fromtimestamp(t.timestamp + entry_tf_sec, tz=timezone.utc).year
         by_year.setdefault(yr, []).append((t, r))
 
     stats: List[YearlyStat] = []
@@ -187,6 +189,8 @@ def build_report(
     equity_curve: List[float],
     initial_capital: float,
     total_bars_1h: int,
+    entry_tf_sec: int = 3600,
+    bars_per_year: float = 252.0 * 23.0,
 ) -> BacktestReport:
     total_trades = len(trades)
     final_capital = equity_curve[-1] if equity_curve else initial_capital
@@ -239,7 +243,7 @@ def build_report(
     expectancy_r = total_r / total_trades
     avg_bars = sum(t.bars_held for t in trades) / total_trades
 
-    years = max(total_bars_1h / (252.0 * 23.0), 1.0 / 12.0)
+    years = max(total_bars_1h / bars_per_year, 1.0 / 12.0)
     trades_per_year = max(total_trades / years, 1.0)
     pct_returns = compute_pct_returns(equity_curve)
     sharpe = compute_sharpe_ratio(pct_returns, periods_per_year=trades_per_year)
@@ -261,7 +265,7 @@ def build_report(
         avg_bars_held=avg_bars,
         status_breakdown=breakdown,
         strategy_stats=_compute_strategy_stats(trades, trade_net_r),
-        yearly_stats=_compute_yearly_stats(trades, trade_net_r),
+        yearly_stats=_compute_yearly_stats(trades, trade_net_r, entry_tf_sec=entry_tf_sec),
     )
 
 

@@ -20,14 +20,19 @@ from src.models import Candle, Direction, SignalCandidate, TradePlan, TradeStatu
 
 
 class TradePlanner:
-    def __init__(self, cfg: Dict[str, Any], risk_pct: float = 0.75):
+    def __init__(self, cfg: Dict[str, Any], risk_pct: float = 0.75, entry_tf_sec: int = 3600):
         self.risk_pct: float = float(risk_pct)
+        self.entry_tf_sec: int = int(entry_tf_sec)
         self.sl_mode: str = str(cfg.get("sl_mode", "atr")).lower()  # atr | swing
+        self.exit_mode: str = str(cfg.get("exit_mode", "fixed_tp")).lower()  # fixed_tp | signal_exit
         self.sl_atr_mult: float = float(cfg.get("sl_atr_mult", 2.5))
         self.swing_lookback_bars: int = int(cfg.get("swing_lookback_bars", 8))
         self.sl_atr_buffer: float = float(cfg.get("sl_atr_buffer", 0.5))
         self.min_sl_atr: float = float(cfg.get("min_sl_atr", 1.0))
         self.max_sl_atr: float = float(cfg.get("max_sl_atr", 3.0))
+        self.min_sl_pct: float = float(cfg.get("min_sl_pct", 0.0))
+        raw_max_lev = cfg.get("max_leverage")
+        self.max_leverage: Optional[float] = float(raw_max_lev) if raw_max_lev is not None else None
         self.tp1_rr: float = float(cfg.get("tp1_rr", 1.2))
         self.tp2_rr: float = float(cfg.get("tp2_rr", 3.0))
         self.move_sl_to_be_at_tp1: bool = bool(cfg.get("move_sl_to_be_at_tp1", False))
@@ -100,8 +105,17 @@ class TradePlanner:
                 tp1 = entry - self.tp1_rr * risk_dist
                 tp2 = entry - self.tp2_rr * risk_dist
 
-        # Tạo signal_id gắn theo mã nhánh + thời điểm đóng nến 1H (UTC) để chống trùng từng nhánh
-        close_dt = datetime.fromtimestamp(candidate.timestamp + 3600, tz=timezone.utc)
+        if self.min_sl_pct > 0 and entry > 0 and (risk_dist / entry) < self.min_sl_pct:
+            return None
+
+        effective_risk_pct = self.risk_pct
+        if self.max_leverage is not None and self.max_leverage > 0 and entry > 0:
+            sl_pct = risk_dist / entry
+            max_risk_by_lev = self.max_leverage * sl_pct * 100.0
+            effective_risk_pct = min(self.risk_pct, max_risk_by_lev)
+
+        # Tạo signal_id gắn theo mã nhánh + thời điểm đóng nến entry (UTC) để chống trùng từng nhánh
+        close_dt = datetime.fromtimestamp(candidate.timestamp + self.entry_tf_sec, tz=timezone.utc)
         signal_id = f"{display_symbol}-{candidate.signal_tag}-{close_dt.strftime('%Y%m%d-%H%M')}"
 
         return TradePlan(
@@ -122,7 +136,7 @@ class TradePlanner:
             setup_reason=candidate.setup_reason,
             strategy_name=candidate.strategy_name,
             strategy_label=candidate.strategy_label,
-            risk_pct=self.risk_pct,
+            risk_pct=round(effective_risk_pct, 4) if self.max_leverage is not None else effective_risk_pct,
             status=TradeStatus.ACTIVE,
         )
 
@@ -151,6 +165,25 @@ class TradePlanner:
         is_buy = trade.direction == Direction.BUY
         rem_ratio = 1.0 - tp1_close_ratio
 
+        if self.exit_mode == "signal_exit":
+            hit_sl = candle.low <= trade.stop_loss if is_buy else candle.high >= trade.stop_loss
+            if hit_sl:
+                trade.status = TradeStatus.SL_HIT
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
+                trade.exit_price = trade.stop_loss
+                trade.realized_r = -1.0
+                return TradeStatus.SL_HIT
+
+            if trade.bars_held >= self.max_holding_bars:
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
+                trade.exit_price = candle.close
+                price_diff = (candle.close - trade.entry) if is_buy else (trade.entry - candle.close)
+                close_r = price_diff / trade.risk_distance if trade.risk_distance > 0 else 0.0
+                trade.realized_r = round(close_r, 4)
+                trade.status = TradeStatus.EXPIRED
+                return TradeStatus.EXPIRED
+            return None
+
         if trade.status == TradeStatus.ACTIVE:
             hit_sl = candle.low <= trade.stop_loss if is_buy else candle.high >= trade.stop_loss
             hit_tp1 = candle.high >= trade.tp1 if is_buy else candle.low <= trade.tp1
@@ -159,22 +192,22 @@ class TradePlanner:
             # Bảo thủ: ưu tiên kiểm tra SL trước
             if hit_sl:
                 trade.status = TradeStatus.SL_HIT
-                trade.closed_time = candle.timestamp + 3600
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
                 trade.exit_price = trade.stop_loss
                 trade.realized_r = -1.0
                 return TradeStatus.SL_HIT
 
             if hit_tp2:
                 trade.status = TradeStatus.TP2_HIT
-                trade.tp1_hit_time = candle.timestamp + 3600
-                trade.closed_time = candle.timestamp + 3600
+                trade.tp1_hit_time = candle.timestamp + self.entry_tf_sec
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
                 trade.exit_price = trade.tp2
                 trade.realized_r = round(tp1_close_ratio * trade.rr_tp1 + rem_ratio * trade.rr_tp2, 4)
                 return TradeStatus.TP2_HIT
 
             if hit_tp1:
                 trade.status = TradeStatus.TP1_HIT
-                trade.tp1_hit_time = candle.timestamp + 3600
+                trade.tp1_hit_time = candle.timestamp + self.entry_tf_sec
                 return TradeStatus.TP1_HIT
 
         elif trade.status == TradeStatus.TP1_HIT:
@@ -191,19 +224,19 @@ class TradePlanner:
                     trade.status = TradeStatus.SL_HIT
                     trade.exit_price = trade.stop_loss
                     trade.realized_r = round(tp1_close_ratio * trade.rr_tp1 - rem_ratio * 1.0, 4)
-                trade.closed_time = candle.timestamp + 3600
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
                 return trade.status
 
             if hit_tp2:
                 trade.status = TradeStatus.TP2_HIT
-                trade.closed_time = candle.timestamp + 3600
+                trade.closed_time = candle.timestamp + self.entry_tf_sec
                 trade.exit_price = trade.tp2
                 trade.realized_r = round(tp1_close_ratio * trade.rr_tp1 + rem_ratio * trade.rr_tp2, 4)
                 return TradeStatus.TP2_HIT
 
         # Kiểm tra hết hạn nắm giữ tối đa
         if trade.bars_held >= self.max_holding_bars:
-            trade.closed_time = candle.timestamp + 3600
+            trade.closed_time = candle.timestamp + self.entry_tf_sec
             trade.exit_price = candle.close
             price_diff = (candle.close - trade.entry) if is_buy else (trade.entry - candle.close)
             close_r = price_diff / trade.risk_distance if trade.risk_distance > 0 else 0.0
@@ -215,3 +248,19 @@ class TradePlanner:
             return TradeStatus.EXPIRED
 
         return None
+
+    def close_on_signal_exit(
+        self,
+        trade: TradePlan,
+        exit_price: float,
+        closed_time: int,
+    ) -> TradeStatus:
+        """Đóng lệnh chủ động khi chiến lược phát tín hiệu thoát (vd phá kênh Donchian 36H)."""
+        is_buy = trade.direction == Direction.BUY
+        price_diff = (exit_price - trade.entry) if is_buy else (trade.entry - exit_price)
+        close_r = price_diff / trade.risk_distance if trade.risk_distance > 0 else 0.0
+        trade.status = TradeStatus.SIGNAL_EXIT
+        trade.exit_price = round(exit_price, 2)
+        trade.closed_time = closed_time
+        trade.realized_r = round(close_r, 4)
+        return TradeStatus.SIGNAL_EXIT

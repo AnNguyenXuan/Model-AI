@@ -14,3 +14,20 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  btc-signal-bot:
+    build: .
+    container_name: btc-signal-bot
+    restart: unless-stopped
+    command: ["python", "main.py", "--mode", "live", "--config", "config/btc.yaml"]
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

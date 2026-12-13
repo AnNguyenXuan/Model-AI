@@ -28,6 +28,13 @@ class TelegramNotifier:
         tz_offset_hours: int = 7,
         timeout_sec: int = 10,
         max_retries: int = 3,
+        asset_name: str = "VÀNG",
+        asset_icon: str = "🟡",
+        bot_title: str = "GOLD BOT",
+        container_name: str = "gold-signal-bot",
+        entry_tf_label: str = "1H",
+        entry_tf_sec: int = 3600,
+        signal_footer: str = "Gợi ý: Chốt 50% khối lượng tại TP1, giữ 50% còn lại hướng tới TP2.",
     ):
         self.bot_token = (bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
         self.chat_id = (chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
@@ -36,6 +43,13 @@ class TelegramNotifier:
         self.tz_label = f"UTC+{tz_offset_hours}" if tz_offset_hours >= 0 else f"UTC{tz_offset_hours}"
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
+        self.asset_name = asset_name
+        self.asset_icon = asset_icon
+        self.bot_title = bot_title
+        self.container_name = container_name
+        self.entry_tf_label = entry_tf_label
+        self.entry_tf_sec = int(entry_tf_sec)
+        self.signal_footer = signal_footer
 
     def is_configured(self) -> bool:
         return bool(self.bot_token and self.chat_id)
@@ -83,14 +97,18 @@ class TelegramNotifier:
         logger.error("Gửi tin nhắn Telegram thất bại sau %d lần thử.", self.max_retries)
         return False
 
-    def format_signal_message(self, plan: TradePlan) -> str:
+    def format_signal_message(
+        self,
+        plan: TradePlan,
+        market_price: Optional[float] = None,
+    ) -> str:
         """Định dạng tin nhắn tín hiệu mới rõ ràng, thoát ký tự HTML an toàn."""
         icon = "🟢" if plan.direction == Direction.BUY else "🔴"
         sl_atr_mult = (plan.risk_distance / plan.atr_1h) if plan.atr_1h > 0 else 0.0
         tp1_dist = abs(plan.tp1 - plan.entry)
         tp2_dist = abs(plan.tp2 - plan.entry)
 
-        close_ts = plan.timestamp + 3600
+        close_ts = plan.timestamp + self.entry_tf_sec
         dt_utc = datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         dt_local = datetime.fromtimestamp(close_ts, tz=self.local_tz).strftime(
             f"%H:%M {self.tz_label}"
@@ -102,10 +120,22 @@ class TelegramNotifier:
         sym_safe = html.escape(plan.symbol)
         label_safe = html.escape(plan.strategy_label)
 
+        mkt_line = ""
+        if market_price is not None and plan.entry > 0:
+            if plan.direction == Direction.BUY:
+                slip_bps = (market_price - plan.entry) / plan.entry * 10000.0
+            else:
+                slip_bps = (plan.entry - market_price) / plan.entry * 10000.0
+            mkt_line = (
+                f"📡 <b>Giá thị trường gửi:</b> <code>{market_price:,.2f}</code> "
+                f"(trượt <code>{slip_bps:+.1f} bps</code>)\n"
+            )
+
         return (
-            f"🟡 <b>TÍN HIỆU VÀNG ({sym_safe}) — {icon} {plan.direction.value} [{label_safe}]</b>\n"
+            f"{self.asset_icon} <b>TÍN HIỆU {html.escape(self.asset_name)} ({sym_safe}) — {icon} {plan.direction.value} [{label_safe}]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b>      <code>{plan.entry:,.2f}</code>\n"
+            f"📍 <b>Entry (tín hiệu):</b> <code>{plan.entry:,.2f}</code>\n"
+            f"{mkt_line}"
             f"🛑 <b>Stop Loss:</b>  <code>{plan.stop_loss:,.2f}</code> (-{plan.risk_distance:.2f} USD | {sl_atr_mult:.1f} ATR)\n"
             f"🎯 <b>TP1 ({plan.rr_tp1:.1f}R):</b> <code>{plan.tp1:,.2f}</code> (+{tp1_dist:.2f} USD)\n"
             f"🎯 <b>TP2 ({plan.rr_tp2:.1f}R):</b> <code>{plan.tp2:,.2f}</code> (+{tp2_dist:.2f} USD)\n"
@@ -116,13 +146,18 @@ class TelegramNotifier:
             f"⚡ <b>Độ tin cậy:</b> {int(plan.confidence * 100)}%\n"
             f"⏰ <b>Thời gian:</b>  {dt_utc} ({dt_local})\n"
             f"🆔 <b>Signal ID:</b>  <code>#{id_safe}</code>\n"
-            f"<i>Gợi ý: Chốt 50% khối lượng tại TP1, giữ 50% còn lại hướng tới TP2.</i>"
+            f"<i>{html.escape(self.signal_footer)}</i>"
         )
 
-    def send_signal(self, plan: TradePlan) -> bool:
-        return self.send_raw(self.format_signal_message(plan))
+    def send_signal(self, plan: TradePlan, market_price: Optional[float] = None) -> bool:
+        return self.send_raw(self.format_signal_message(plan, market_price=market_price))
 
-    def format_update_message(self, plan: TradePlan, event: TradeStatus) -> str:
+    def format_update_message(
+        self,
+        plan: TradePlan,
+        event: TradeStatus,
+        market_price: Optional[float] = None,
+    ) -> str:
         sym = html.escape(plan.symbol)
         sig_id = html.escape(plan.signal_id)
         lbl = html.escape(plan.strategy_label)
@@ -151,16 +186,37 @@ class TelegramNotifier:
             return (
                 f"🛑 <b>CHẠM STOP LOSS — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
                 f"Giá chạm SL <code>{exit_str}</code>.\n"
-                f"📉 Kết quả: <b>{r_str}</b> (giữ {plan.bars_held} nến 1H)."
+                f"📉 Kết quả: <b>{r_str}</b> (giữ {plan.bars_held} nến {self.entry_tf_label})."
+            )
+        if event == TradeStatus.SIGNAL_EXIT:
+            mkt_part = ""
+            if market_price is not None and plan.exit_price and plan.exit_price > 0:
+                if plan.direction == Direction.BUY:
+                    slip_bps = (plan.exit_price - market_price) / plan.exit_price * 10000.0
+                else:
+                    slip_bps = (market_price - plan.exit_price) / plan.exit_price * 10000.0
+                mkt_part = (
+                    f"\n📡 Giá thị trường lúc gửi: <code>{market_price:,.2f}</code> "
+                    f"(trượt <code>{slip_bps:+.1f} bps</code>)."
+                )
+            return (
+                f"🔄 <b>TÍN HIỆU THOÁT LỆNH — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
+                f"Đóng vị thế chủ động theo kênh thoát tại giá tín hiệu <code>{exit_str}</code>.{mkt_part}\n"
+                f"📊 Kết quả ròng ước tính: <b>{r_str}</b> (giữ {plan.bars_held} nến {self.entry_tf_label})."
             )
         return (
             f"⌛ <b>HẾT HẠN KÈO — {sym} {plan.direction.value} [{lbl}]</b> (<code>#{sig_id}</code>)\n"
-            f"Đóng theo giá đóng cửa <code>{exit_str}</code> sau {plan.bars_held} nến 1H.\n"
+            f"Đóng theo giá đóng cửa <code>{exit_str}</code> sau {plan.bars_held} nến {self.entry_tf_label}.\n"
             f"📊 Kết quả ước tính: <b>{r_str}</b>."
         )
 
-    def send_trade_update(self, plan: TradePlan, event: TradeStatus) -> bool:
-        return self.send_raw(self.format_update_message(plan, event))
+    def send_trade_update(
+        self,
+        plan: TradePlan,
+        event: TradeStatus,
+        market_price: Optional[float] = None,
+    ) -> bool:
+        return self.send_raw(self.format_update_message(plan, event, market_price=market_price))
 
     def send_heartbeat(
         self,
@@ -171,9 +227,9 @@ class TelegramNotifier:
     ) -> bool:
         now_local = datetime.now(self.local_tz).strftime(f"%Y-%m-%d %H:%M {self.tz_label}")
         msg = (
-            f"💚 <b>GOLD BOT HEARTBEAT — {html.escape(symbol)}</b>\n"
+            f"💚 <b>{html.escape(self.bot_title)} HEARTBEAT — {html.escape(symbol)}</b>\n"
             f"⏰ Thời điểm: {now_local}\n"
-            f"💰 Giá đóng cửa 1H gần nhất: <code>{last_price:,.2f}</code>\n"
+            f"💰 Giá đóng cửa {self.entry_tf_label} gần nhất: <code>{last_price:,.2f}</code>\n"
             f"📂 Tín hiệu đang mở: <b>{open_count}</b>\n"
             f"📊 7 ngày qua: {weekly_stats.get('total_signals', 0)} tín hiệu | "
             f"Đã đóng: {weekly_stats.get('closed_signals', 0)} "
@@ -184,10 +240,10 @@ class TelegramNotifier:
     def send_error_alert(self, error_detail: str) -> bool:
         safe = html.escape(error_detail[:500])
         msg = (
-            f"⚠️ <b>CẢNH BÁO LỖI HỆ THỐNG GOLD BOT</b>\n"
+            f"⚠️ <b>CẢNH BÁO LỖI HỆ THỐNG {html.escape(self.bot_title)}</b>\n"
             f"Bot gặp lỗi liên tiếp khi lấy dữ liệu/xử lý:\n"
             f"<code>{safe}</code>\n"
-            f"Vui lòng kiểm tra <code>docker logs gold-signal-bot</code> trên VPS."
+            f"Vui lòng kiểm tra <code>docker logs {html.escape(self.container_name)}</code> trên VPS."
         )
         return self.send_raw(msg)
 
@@ -195,7 +251,7 @@ class TelegramNotifier:
         now_local = datetime.now(self.local_tz).strftime(f"%Y-%m-%d %H:%M:%S {self.tz_label}")
         msg = (
             f"✅ <b>Kết nối Telegram thành công!</b>\n"
-            f"Gold Signal Bot (XAUUSD Swing 1H/4H) đã sẵn sàng gửi tín hiệu.\n"
+            f"{html.escape(self.bot_title)} ({html.escape(self.asset_name)} - {self.entry_tf_label}) đã sẵn sàng gửi tín hiệu.\n"
             f"⏰ {now_local}"
         )
         return self.send_raw(msg)

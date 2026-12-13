@@ -218,17 +218,17 @@ def validate_no_gaps(
     return gaps
 
 
-def resample_candles(candles_1h: List[Candle], target_tf: str) -> List[Candle]:
+def resample_candles(candles: List[Candle], target_tf: str) -> List[Candle]:
     """
-    Tổng hợp nến khung lớn (4h hoặc 1d) từ chuỗi nến 1H theo đúng bucket giờ của chuỗi đầu vào.
+    Tổng hợp nến khung lớn hơn (vd 15m -> 30m/1h/4h, hoặc 1h -> 4h/1d) theo đúng bucket thời gian.
     Chỉ tạo ra nến hợp lệ và giữ đúng thứ tự thời gian, không leak tương lai.
     """
     target_sec = timeframe_to_seconds(target_tf)
-    if target_sec < 3600 or target_sec % 3600 != 0:
-        raise ValueError(f"Chỉ hỗ trợ resample từ 1h sang bội số của 1h (vd 4h, 1d), nhận: {target_tf}")
+    if target_sec < 300:
+        raise ValueError(f"Khung thời gian đích không hợp lệ để resample: {target_tf}")
 
     buckets: Dict[int, List[Candle]] = {}
-    for c in candles_1h:
+    for c in candles:
         bucket_ts = (c.timestamp // target_sec) * target_sec
         buckets.setdefault(bucket_ts, []).append(c)
 
