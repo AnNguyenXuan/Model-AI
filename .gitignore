@@ -5,7 +5,7 @@ env/
 
 # Environment secrets
 .env
-
+.env.example
 # Python caches
 __pycache__/
 *.pyc
