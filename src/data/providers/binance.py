@@ -164,6 +164,9 @@ class BinanceProvider(MarketDataProvider):
                         low=float(r[3]),
                         close=float(r[4]),
                         volume=float(r[5]),
+                        quote_volume=float(r[7]) if len(r) > 7 else 0.0,
+                        trades=int(r[8]) if len(r) > 8 else 0,
+                        taker_buy_volume=float(r[9]) if len(r) > 9 else 0.0,
                     )
                     for r in rows
                 ]

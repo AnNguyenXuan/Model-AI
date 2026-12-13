@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 from src.data.pipeline import timeframe_to_seconds
 from src.risk.trade_planner import TradePlanner
 from src.strategy.base import BaseStrategy
+from src.strategy.btc.orderflow_delta import BtcOrderFlowDeltaStrategy
 from src.strategy.btc.turtle_breakout import BtcTurtleBreakoutStrategy
 from src.strategy.gold_daily_dip import GoldDailyDipStrategy
 from src.strategy.gold_pullback_bo import GoldPullbackBreakoutStrategy
@@ -31,6 +32,7 @@ _STRATEGY_CLASSES = {
     "pullback_bo_4h": GoldPullbackBreakoutStrategy,
     # Nhánh Bitcoin (BTCUSDT — Binance 24/7)
     "btc_turtle_1h": BtcTurtleBreakoutStrategy,
+    "btc_orderflow_delta_1h": BtcOrderFlowDeltaStrategy,
 }
 
 

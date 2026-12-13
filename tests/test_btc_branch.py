@@ -15,6 +15,7 @@ from src.notifier.telegram import TelegramNotifier
 from src.risk.trade_planner import TradePlanner
 from src.runner.live_runner import LiveRunner
 from src.storage.state_store import StateStore
+from src.strategy.btc.orderflow_delta import BtcOrderFlowDeltaStrategy
 from src.strategy.btc.turtle_breakout import BtcTurtleBreakoutStrategy
 from src.strategy.factory import build_engines
 
@@ -58,8 +59,8 @@ class TestBtcBranch(unittest.TestCase):
         self.assertIn("fapi.binance.com", fut.base_url)
 
         raw_rows = [
-            [1704067200000, "42283.58", "42554.57", "42261.02", "42475.23", "1271.68", 1704070799999],
-            [1704070800000, "42475.23", "42610.00", "42400.00", "42590.50", "980.12", 1704074399999],
+            [1704067200000, "42283.58", "42554.57", "42261.02", "42475.23", "1271.68", 1704070799999, "53900000.0", 42000, "700.00", "29700000.0"],
+            [1704070800000, "42475.23", "42610.00", "42400.00", "42590.50", "980.12", 1704074399999, "41700000.0", 31000, "450.00", "19150000.0"],
         ]
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -74,6 +75,9 @@ class TestBtcBranch(unittest.TestCase):
         self.assertAlmostEqual(candles[0].open, 42283.58)
         self.assertAlmostEqual(candles[0].close, 42475.23)
         self.assertAlmostEqual(candles[0].volume, 1271.68)
+        self.assertAlmostEqual(candles[0].quote_volume, 53900000.0)
+        self.assertEqual(candles[0].trades, 42000)
+        self.assertAlmostEqual(candles[0].taker_buy_volume, 700.0)
 
         # Kiểm tra fetch_live_price cho đo trượt giá thật
         ticker_resp = MagicMock()
@@ -253,6 +257,99 @@ class TestBtcBranch(unittest.TestCase):
             self.assertTrue(slip_csv.exists())
             content = slip_csv.read_text(encoding="utf-8")
             self.assertIn("65000.00,65032.50,5.00", content)
+
+    def test_h2b_orderflow_delta_strategy_and_zero_lookahead(self):
+        # Tạo chuỗi 960 nến 1H có xu hướng 4H tăng, order-flow cân bằng rồi bùng nổ mua chủ động ở bar 850..875
+        bars = []
+        price = 40000.0
+        for i in range(960):
+            ts = 1700000000 + i * 3600
+            if i < 840:
+                step = 18.0 if i % 2 == 0 else -12.0
+                tb_ratio = 0.51 if i % 3 == 0 else 0.49
+                qvol = 10_000_000.0
+            elif i < 890:
+                step = 200.0
+                tb_ratio = 0.78  # Dòng tiền mua chủ động bùng nổ mạnh
+                qvol = 45_000_000.0
+            else:
+                step = -380.0
+                tb_ratio = 0.30
+                qvol = 30_000_000.0
+            o = price
+            c = max(1000.0, price + step)
+            h = max(o, c) + 120.0
+            l = min(o, c) - 120.0
+            vol = qvol / c
+            bars.append(
+                Candle(
+                    timestamp=ts, open=o, high=h, low=l, close=c,
+                    volume=vol, quote_volume=qvol, trades=5000, taker_buy_volume=vol * tb_ratio,
+                )
+            )
+            price = c
+
+        cfg = load_config("config/btc.yaml")
+        cfg["engines"] = [
+            {
+                "name": "btc_h2b_orderflow",
+                "type": "btc_orderflow_delta_1h",
+                "label": "BTC H2B DELTA",
+                "tag": "H2B24",
+                "enabled": True,
+                "risk_per_trade_pct": 0.50,
+                "strategy": {
+                    "delta_window_bars": 24,
+                    "zscore_window_bars": 168,
+                    "zscore_threshold": 2.0,
+                    "exit_lookback": 36,
+                    "require_4h_trend": True,
+                },
+                "risk": {
+                    "sl_mode": "atr",
+                    "exit_mode": "signal_exit",
+                    "sl_atr_mult": 2.5,
+                    "min_sl_pct": 0.0025,
+                    "max_leverage": 2.0,
+                    "cooldown_bars_after_close": 1,
+                    "max_holding_bars": 1440,
+                },
+            }
+        ]
+        engines = build_engines(cfg)
+        self.assertIsInstance(engines[0].strategy, BtcOrderFlowDeltaStrategy)
+
+        c4h = resample_candles(bars, "4h")
+        c1d = resample_candles(bars, "1d")
+        feat_cfg = cfg["features"]
+        trades_full, _, _ = run_multi_engine_backtest(
+            candles_1h=bars, candles_4h=c4h, candles_1d=c1d,
+            features_1h=build_features(bars, feat_cfg["entry_1h"]),
+            features_4h=build_features(c4h, feat_cfg["trend_4h"]),
+            features_1d=build_features(c1d, feat_cfg["macro_1d"]),
+            engines=engines, backtest_cfg=cfg["backtest"], portfolio_cfg=cfg["portfolio"],
+            display_symbol="BTCUSDT", bars_per_year=365.25 * 24.0,
+        )
+        self.assertGreater(len(trades_full), 0)
+        self.assertEqual(trades_full[0].direction, Direction.BUY)
+
+        # Kiểm tra không lookahead: cắt tại bar 930
+        cut = 930
+        b_cut = bars[:cut]
+        c4_cut = resample_candles(b_cut, "4h")
+        c1_cut = resample_candles(b_cut, "1d")
+        trades_cut, _, _ = run_multi_engine_backtest(
+            candles_1h=b_cut, candles_4h=c4_cut, candles_1d=c1_cut,
+            features_1h=build_features(b_cut, feat_cfg["entry_1h"]),
+            features_4h=build_features(c4_cut, feat_cfg["trend_4h"]),
+            features_1d=build_features(c1_cut, feat_cfg["macro_1d"]),
+            engines=build_engines(cfg), backtest_cfg=cfg["backtest"], portfolio_cfg=cfg["portfolio"],
+            display_symbol="BTCUSDT", bars_per_year=365.25 * 24.0,
+        )
+        cut_ts = bars[cut - 2].timestamp
+        full_before = [(t.signal_id, t.entry, t.stop_loss) for t in trades_full if t.closed_time and t.closed_time <= cut_ts]
+        cut_before = [(t.signal_id, t.entry, t.stop_loss) for t in trades_cut if t.closed_time and t.closed_time <= cut_ts]
+        self.assertEqual(full_before, cut_before)
 
 
 if __name__ == "__main__":

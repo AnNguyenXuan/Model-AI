@@ -243,6 +243,9 @@ def resample_candles(candles: List[Candle], target_tf: str) -> List[Candle]:
                 low=min(x.low for x in group),
                 close=group[-1].close,
                 volume=sum(x.volume for x in group),
+                quote_volume=sum(x.quote_volume for x in group),
+                trades=sum(x.trades for x in group),
+                taker_buy_volume=sum(x.taker_buy_volume for x in group),
             )
         )
     return result

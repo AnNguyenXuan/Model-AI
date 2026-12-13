@@ -32,6 +32,9 @@ class Candle:
     low: float
     close: float
     volume: float = 0.0
+    quote_volume: float = 0.0
+    trades: int = 0
+    taker_buy_volume: float = 0.0
 
     @property
     def range(self) -> float:

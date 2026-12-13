@@ -28,7 +28,7 @@ def build_market_context(
     features_1h: Dict[str, List[Optional[float]]],
     features_4h: Dict[str, List[Optional[float]]],
     features_1d: Dict[str, List[Optional[float]]],
-    window_1h: int = 120,
+    window_1h: int = 220,
     window_4h: int = 50,
 ) -> MarketContext:
     """Dựng MarketContext tại đúng chỉ số nến đã đóng (không lookahead)."""
