@@ -1,90 +1,111 @@
 """
-Điểm khởi chạy — nối tất cả các lớp lại với nhau theo config.yaml.
+Điểm khởi chạy duy nhất (CLI) cho Hệ thống Phát hiện Tín hiệu Vàng (XAUUSD).
 
-    python main.py --mode backtest --config config/config.yaml
-    python main.py --mode backtest --config config/config.yaml --anchor-time "2026-06-15 00:00:00"
-
-Giai đoạn hiện tại: pipeline chỉ sinh TÍN HIỆU đảo chiều (BUY/SELL/HOLD),
-CHƯA tính size/SL/TP (xem risk/risk_manager.py). Xem docs/roadmap.md giai
-đoạn 2 khi cần thêm quản lý vốn.
+Các chế độ:
+  1. Backtest kiểm chứng chiến lược:
+       python main.py --mode backtest --config config/config.yaml --provider csv
+  2. Chạy realtime 24/7 (dùng trong Docker trên VPS Linux):
+       python main.py --mode live --config config/config.yaml
+     Hoặc chạy thử đúng 1 chu kỳ:
+       python main.py --mode live --config config/config.yaml --once
+  3. Kiểm tra kết nối Telegram Bot:
+       python main.py --mode test-telegram --config config/config.yaml
 """
 
+from __future__ import annotations
+
 import argparse
-from datetime import datetime, timezone
+import sys
 
-import yaml
-
-from data.fetch import build_data_request, fetch_from_request
-from data.pipeline import clean_candles
-from features.registry import build_features
-from decision.trend_reversal import TrendReversalEngine
-from risk.risk_manager import RiskManager
-from backtest.engine import run_backtest
-from features.feature_logger import log_features
+from src.config import load_config, setup_logging
+from src.data.providers.twelvedata import TwelveDataProvider
+from src.notifier.telegram import TelegramNotifier
+from src.runner.backtest_runner import run_backtest_mode
+from src.runner.live_runner import LiveRunner
+from src.storage.state_store import StateStore
+from src.strategy.factory import build_engines
 
 
-def load_config(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+def build_telegram_notifier(cfg: dict) -> TelegramNotifier:
+    tg_cfg = cfg.get("telegram", {})
+    return TelegramNotifier(
+        enabled=bool(tg_cfg.get("enabled", True)),
+        tz_offset_hours=int(tg_cfg.get("display_timezone_offset_hours", 7)),
+        timeout_sec=int(tg_cfg.get("request_timeout_sec", 10)),
+    )
 
 
-def parse_anchor_time(value: str) -> datetime:
-    """CLI truyền chuỗi 'YYYY-MM-DD HH:MM:SS' (giờ UTC) -> datetime có tzinfo."""
-    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-
-
-def build_decision_engine(cfg: dict):
-    name = cfg["decision"]["engine"]
-    if name == "trend_reversal":
-        return TrendReversalEngine()
-    # "ml_classifier": MLClassifierEngine,  # thêm ở giai đoạn 3 (xem docs/roadmap.md)
-    # "rl_agent": RLAgentEngine,            # thêm ở giai đoạn 5
-    raise ValueError(f"Decision engine '{name}' chưa được đăng ký trong main.py")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["backtest", "live"], default="backtest")
-    parser.add_argument("--config", default="config/config.yaml")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Gold (XAUUSD) Realtime Signal & Backtest Bot")
     parser.add_argument(
-        "--anchor-time",
+        "--mode",
+        choices=["backtest", "live", "test-telegram"],
+        required=True,
+        help="Chế độ hoạt động: backtest | live | test-telegram",
+    )
+    parser.add_argument("--config", default="config/config.yaml", help="Đường dẫn file config YAML")
+    parser.add_argument("--env", default=".env", help="Đường dẫn file biến môi trường .env")
+    parser.add_argument(
+        "--provider",
+        choices=["twelvedata", "csv"],
         default=None,
-        help=(
-            "Mốc thời gian UTC để lấy dữ liệu, định dạng 'YYYY-MM-DD HH:MM:SS'. "
-            "Bỏ trống = lấy realtime (mặc định). Ưu tiên hơn data.anchor_time "
-            "trong config.yaml nếu cả hai cùng được khai báo."
-        ),
+        help="Ghi đè nguồn dữ liệu backtest (mặc định dùng CSV nội bộ, không gọi API)",
+    )
+    parser.add_argument("--start-date", default=None, help="Ngày bắt đầu backtest YYYY-MM-DD (UTC)")
+    parser.add_argument("--end-date", default=None, help="Ngày kết thúc backtest YYYY-MM-DD (UTC)")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Chỉ chạy đúng 1 chu kỳ live rồi thoát (dùng để kiểm tra nhanh)",
     )
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    cfg = load_config(config_path=args.config, env_path=args.env)
+    logger = setup_logging(cfg)
 
-    anchor_time = parse_anchor_time(args.anchor_time) if args.anchor_time else None
+    if args.mode == "test-telegram":
+        notifier = build_telegram_notifier(cfg)
+        ok = notifier.send_test_message()
+        if ok:
+            print("Gửi tin nhắn kiểm tra Telegram thành công!")
+            sys.exit(0)
+        print("Gửi tin nhắn Telegram thất bại. Hãy kiểm tra TELEGRAM_BOT_TOKEN và TELEGRAM_CHAT_ID trong .env.")
+        sys.exit(1)
 
-    data_req = build_data_request(cfg, anchor_time_override=anchor_time)
-    candles = clean_candles(fetch_from_request(data_req))
+    if args.mode == "backtest":
+        run_backtest_mode(
+            cfg,
+            provider_override=args.provider,
+            start_date_override=args.start_date,
+            end_date_override=args.end_date,
+        )
+        return
 
-    # Tính toàn bộ feature cần thiết dựa theo config.features.indicators —
-    # không còn hardcode ema(candles, 20)/rsi(candles, 14)... trong main.py.
-    features = build_features(candles, cfg["features"]["indicators"])
-    log_features(candles, features)  # -> logs/features.log
-    engine = build_decision_engine(cfg)
-    risk_manager = RiskManager(
-        log_path=cfg.get("risk", {}).get("log_path", "logs/reversals.log")
+    # Mode: live
+    td_cfg = cfg["data"].get("twelvedata", {})
+    provider = TwelveDataProvider(
+        base_url=td_cfg.get("base_url", "https://api.twelvedata.com"),
+        timeout_sec=int(td_cfg.get("timeout_sec", 15)),
+        max_retries=int(td_cfg.get("max_retries", 3)),
+        retry_backoff_sec=float(td_cfg.get("retry_backoff_sec", 2.0)),
+    )
+    engines = build_engines(cfg)
+    store = StateStore(db_path=cfg.get("storage", {}).get("db_path", "data/signals.db"))
+    notifier = build_telegram_notifier(cfg)
+
+    runner = LiveRunner(
+        cfg=cfg,
+        provider=provider,
+        engines=engines,
+        store=store,
+        notifier=notifier,
     )
 
-    if args.mode != "backtest":
-        raise NotImplementedError("Live loop chưa implement — xem docs/roadmap.md giai đoạn 6.")
-
-    results = run_backtest(candles, features, engine, risk_manager)
-
-    reversal_count = sum(1 for r in results if r["signal"].is_reversal)
-    log_path = cfg.get("risk", {}).get("log_path", "logs/reversals.log")
-    anchor_note = f", mốc dữ liệu: {args.anchor_time}" if args.anchor_time else ", dữ liệu: realtime"
-    print(
-        f"Đã chạy backtest {len(results)} nến{anchor_note}, "
-        f"phát hiện {reversal_count} điểm đảo chiều. Xem log tại {log_path}"
-    )
+    if args.once:
+        res = runner.run_once()
+        logger.info("Chế độ --once hoàn tất: %s", res)
+    else:
+        runner.run_forever()
 
 
 if __name__ == "__main__":

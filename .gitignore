@@ -1,14 +1,26 @@
-# Bỏ qua thư mục môi trường ảo
+# Virtual environments
 venv/
 .venv/
 env/
 
-# Bỏ qua file biến môi trường (chứa mật khẩu/API keys)
+# Environment secrets
 .env
 
-# Bỏ qua thư mục cache của Python
+# Python caches
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 
-# Bỏ qua cấu hình của VS Code
+# Runtime logs & local databases
+logs/*.log
+logs/*.log.*
+logs/*.csv
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/history/*.csv
+
+# IDE
 .vscode/
+.idea/

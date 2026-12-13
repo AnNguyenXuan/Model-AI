@@ -1,41 +1,153 @@
-# Cấu hình chung cho bot
+# =============================================================================
+# Cấu hình Hệ thống Phát hiện Tín hiệu Vàng (XAUUSD) — 3-Engine Swing Portfolio
+# =============================================================================
 
-symbol: "BTCUSDT"
-timeframe: "15m"           # khung giờ biến động nhanh -> dùng cho trend_reversal
+symbol: "XAU/USD"              # Ký hiệu chuẩn trên Twelve Data (chỉ dùng cho --mode live)
+display_symbol: "XAUUSD"
+
+timeframes:
+  entry: "1h"                  # Khung theo dõi đóng nến & kiểm tra TP/SL realtime
+  trend: "4h"                  # Khung chính cho CORE (Donchian-20) và S4 (Pullback->BO8)
+  macro: "1d"                  # Khung xác nhận vĩ mô & khung chính cho S1 (1D Dip-Buy)
 
 data:
-  source: "binance"          # nguồn dữ liệu, tuỳ bạn implement trong data/fetch.py
-  lookback_bars: 500         # số nến lịch sử tải mỗi lần
-  anchor_time: null          # null = lấy realtime; hoặc "YYYY-MM-DD HH:MM:SS" (UTC)
-                              # để cố định mốc, ví dụ: "2026-06-15 00:00:00"
-                              # --anchor-time truyền ở CLI sẽ ưu tiên hơn giá trị này
-  force_refresh: false        # true = bỏ qua cache CSV, luôn gọi lại API (chỉ áp dụng khi realtime)
+  provider: "twelvedata"       # Chỉ dùng cho --mode live (backtest luôn đọc CSV bên dưới)
+  twelvedata:
+    base_url: "https://api.twelvedata.com"
+    timeout_sec: 15
+    max_retries: 3
+    retry_backoff_sec: 2.0
+    live_lookback_1h: 300      # Đủ tính chỉ báo & kiểm tra TP/SL 1H
+    live_lookback_4h: 260      # Đủ tính EMA200 + ATR + ADX trên 4H
+    live_lookback_1d: 250      # Đủ tính EMA50 + EMA200 + RSI5 + ATR trên 1D
+  csv:
+    path_1h: "data/history/XAU_1h_data.csv"
+    path_4h: "data/history/XAU_4h_data.csv"
+    path_1d: "data/history/XAU_1d_data.csv"
 
-# Mỗi entry: alias tự đặt -> {func: tên hàm trong features/registry.py, ...tham số}
-# Alias PHẢI trùng tên field tương ứng trong decision/base.py::MarketState
-# để decision engine đọc được (xem backtest/engine.py).
 features:
-  indicators:
-    ema_fast:
-      func: ema
-      period: 9
-    ema_mid:
-      func: ema
-      period: 21
-    ema_slow:
-      func: ema
-      period: 50
-    rsi_fast:
-      func: rsi
-      period: 9
+  entry_1h:
+    ema_fast: { func: ema, period: 20 }
+    ema_slow: { func: ema, period: 50 }
+    rsi:      { func: rsi, period: 14 }
+    atr:      { func: atr, period: 14 }
+    adx:      { func: adx, period: 14 }
+  trend_4h:
+    ema_20:   { func: ema, period: 20 }   # Dùng cho S4 (Pullback chạm EMA20)
+    ema_fast: { func: ema, period: 50 }
+    ema_slow: { func: ema, period: 200 }
+    atr:      { func: atr, period: 14 }
+    adx:      { func: adx, period: 14 }
+  macro_1d:
+    ema_fast: { func: ema, period: 50 }
+    ema_slow: { func: ema, period: 200 }
+    atr:      { func: atr, period: 14 }   # Dùng đặt SL cho S1 (1D Dip-Buy)
+    rsi_5:    { func: rsi, period: 5 }    # Dùng phát hiện nhịp chỉnh sâu cho S1
 
-decision:
-  engine: "trend_reversal"   # trend_reversal | ml_classifier | rl_agent
+# =============================================================================
+# Danh mục 3-Engine đã kiểm chứng độc lập IS (2004-2019) & OOS (2020-2026)
+# Bật/tắt từng nhánh dễ dàng bằng `enabled: true | false`
+# =============================================================================
+portfolio:
+  max_total_open_signals: 3    # Tổng tối đa số lệnh mở đồng thời cả 3 nhánh (đặt 2 nếu muốn siết chặt hơn)
 
-risk:
-  log_path: "logs/reversals.log"   # nơi ghi log mỗi khi có điểm đảo chiều
+engines:
+  # --- Nhánh 1 (CORE): 4H Donchian-20 Breakout + 1D Macro ---
+  - name: "core_4h_donchian"
+    type: "donchian_4h"
+    label: "4H DONCHIAN"
+    tag: "DC4H"
+    enabled: true
+    risk_per_trade_pct: 0.75   # 0.75%/nhánh -> Max DD ~10.5%; nâng lên 1.5%-2.0% nếu chấp nhận DD ~20-26%
+    strategy:
+      donchian_period: 20
+      use_macro_1d_filter: true
+      allow_sell: false
+      block_rollover_hours_utc: []
+      friday_cutoff_hour_utc: 22
+      max_candle_range_atr: 2.5
+      min_atr_pct_4h: 0.001
+    risk:
+      sl_mode: "atr"
+      sl_atr_mult: 2.5
+      tp1_rr: 1.2
+      tp2_rr: 3.0
+      move_sl_to_be_at_tp1: false
+      max_active_signals: 1
+      cooldown_bars_after_close: 4
+      max_holding_bars: 240
+
+  # --- Nhánh 2 (S1): 1D Dip-Buy (Bắt nhịp chỉnh sâu trong 1D Uptrend) ---
+  - name: "s1_1d_dip_buy"
+    type: "dip_buy_1d"
+    label: "1D DIP-BUY"
+    tag: "DIP1D"
+    enabled: true
+    risk_per_trade_pct: 0.75
+    strategy:
+      rsi_oversold_threshold: 35.0
+      max_candle_range_atr: 2.5
+      min_atr_pct_1d: 0.002
+      friday_cutoff_hour_utc: 22
+    risk:
+      sl_mode: "atr"
+      sl_atr_mult: 2.0
+      tp1_rr: 1.2
+      tp2_rr: 2.5
+      move_sl_to_be_at_tp1: false
+      max_active_signals: 1
+      cooldown_bars_after_close: 4
+      max_holding_bars: 360    # ~15 ngày giao dịch (khung Ngày)
+
+  # --- Nhánh 3 (S4): 4H Pullback chạm EMA20 -> Phá đỉnh 8 nến 4H (1-2-3 Continuation) ---
+  - name: "s4_4h_pullback_bo8"
+    type: "pullback_bo_4h"
+    label: "4H PULLBACK-BO"
+    tag: "PB8"
+    enabled: true
+    risk_per_trade_pct: 0.75
+    strategy:
+      breakout_period: 8
+      use_macro_1d_filter: true
+      block_rollover_hours_utc: []
+      friday_cutoff_hour_utc: 22
+      max_candle_range_atr: 2.5
+      min_atr_pct_4h: 0.001
+    risk:
+      sl_mode: "atr"
+      sl_atr_mult: 2.5
+      tp1_rr: 1.2
+      tp2_rr: 3.0
+      move_sl_to_be_at_tp1: false
+      max_active_signals: 1
+      cooldown_bars_after_close: 4
+      max_holding_bars: 240
 
 backtest:
-  start_date: "2024-01-01"
-  end_date: "2024-12-31"
-  initial_capital: 10000   # chưa dùng tới ở giai đoạn hiện tại (chưa có size/PnL)
+  provider: "csv"              # Backtest luôn đọc CSV nội bộ (không gọi API); chỉ live mới gọi API
+  start_date: "2004-06-11"
+  end_date: "2026-01-31"
+  initial_capital: 10000.0
+  spread_usd: 0.0              # Đặt 0 để tự tính theo spread_bps tương đối qua mọi thời kỳ giá
+  spread_bps: 1.5              # 1.5 bps (~$0.06 @ $400, ~$0.35 @ $2,300, ~$0.60 @ $4,000)
+  tp1_close_ratio: 0.5         # Chốt 50% khối lượng tại TP1, 50% tại TP2
+
+live:
+  candle_close_delay_sec: 15   # Đợi 15 giây sau HH:00:00 UTC để API chốt nến 1H
+  poll_sleep_max_sec: 30       # Ngủ lát ngắn để bắt SIGTERM nhanh khi dừng Docker
+  heartbeat_hour_utc: 1        # 01:00 UTC = 08:00 giờ Việt Nam
+  max_consecutive_errors: 3    # Gửi cảnh báo lỗi Telegram nếu API lỗi liên tiếp >= 3 lần
+
+storage:
+  db_path: "data/signals.db"
+
+logging:
+  dir: "logs"
+  filename: "bot.log"
+  max_bytes: 5242880           # 5 MB mỗi file log
+  backup_count: 5              # Giữ tối đa 5 file xoay vòng (~25 MB tổng)
+
+telegram:
+  enabled: true
+  display_timezone_offset_hours: 7   # UTC+7 Việt Nam
+  request_timeout_sec: 10
